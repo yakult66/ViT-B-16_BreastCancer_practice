@@ -20,3 +20,4 @@ wandb/
 *.mha
 test/mini_images_10/
 test/patches/
+test/check/
