@@ -20,3 +20,4 @@ wandb/
 *.mha
 archive/patches/
 archive/check*/
+data/curia2_stream/
