@@ -130,7 +130,8 @@ def augmentation(hu_cube: np.ndarray,
                  shift_mm: float = 2.0,
                  scale: float = 0.0,
                  hu_shift: float = 20.0,
-                 noise_std: float = 20.0) -> np.ndarray:
+                 noise_std: float = 20.0,
+                 record: dict | None = None) -> np.ndarray:
     """只給訓練集用，若都設 0 / False ->沒做擴增。
     hu_cube    : HU 方塊 (Z, Y, X)，建議比 out_size 大（例如 96），轉完四角才不會補到空氣
     rng        : 亂數產生器，給固定 seed 可以重現結果；None = 每次都不同
@@ -142,14 +143,17 @@ def augmentation(hu_cube: np.ndarray,
     scale      : 隨機放大縮小 ±scale（0.1 = ±10%）；大小是惡性的重要線索，預設不做
     hu_shift   : 整體 HU 隨機加減 ±hu_shift（模擬不同機器）
     noise_std  : 加上標準差 noise_std HU 的雜訊
+    record     : 給一個 dict 就把每一步的中間結果和抽到的數值記進去（檢查用，不影響結果）
     """
     rng = rng or np.random.default_rng()
 
     # 1. 翻轉：機率<50%,{axix=>0(頭腳翻轉),＝>1(前胸後背翻轉),=>2(左右翻轉)}
+    flipped = []
     if flip:
         for axis in (0, 1, 2):                           
             if rng.random() < 0.5:
                 hu_cube = np.flip(hu_cube, axis)
+                flipped.append(axis)
 
     img = sitk.GetImageFromArray(hu_cube.astype(np.float32))
     center = [(n - 1) / 2.0 for n in img.GetSize()]
@@ -162,7 +166,8 @@ def augmentation(hu_cube: np.ndarray,
     rotate = sitk.Euler3DTransform()
     rotate.SetCenter(center)
     rotate.SetRotation(angle_x, angle_y, angle_z)
-    rotate.SetTranslation(rng.uniform(-shift_mm, shift_mm, 3).tolist())
+    translation = rng.uniform(-shift_mm, shift_mm, 3)
+    rotate.SetTranslation(translation.tolist())
 
     s = rng.uniform(1 - scale, 1 + scale)
     zoom = sitk.ScaleTransform(3, [s, s, s])
@@ -177,8 +182,15 @@ def augmentation(hu_cube: np.ndarray,
     hu = sitk.GetArrayFromImage(img) # 轉回(Z, Y, X)
 
     # 3. 強度：整體 HU 加減 + 雜訊
-    hu = hu + rng.uniform(-hu_shift, hu_shift)
-    hu = hu + rng.normal(0, noise_std, hu.shape)
+    geom = hu
+    shift_value = rng.uniform(-hu_shift, hu_shift)
+    hu = hu + shift_value
+    noise = rng.normal(0, noise_std, hu.shape)
+    if record is not None:
+        record.update(flip_axes=flipped, flipped_cube=hu_cube.copy(), geom=geom.copy(),
+                      angles_deg=np.rad2deg([angle_x, angle_y, angle_z]), translation_mm=translation,
+                      scale=s, hu_shift=shift_value, after_shift=hu.copy(), noise=noise)
+    hu = hu + noise
     return hu.astype(np.float32)
 
 
