@@ -21,3 +21,5 @@ wandb/
 archive/patches/
 archive/check*/
 data/curia2_stream/
+data/curia2_full/
+results/

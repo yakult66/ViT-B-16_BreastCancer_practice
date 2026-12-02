@@ -139,6 +139,181 @@ def extract_features(planes: dict, processor, model, device: str,
     return _pool(model(**inputs), pooling).reshape(-1).float().cpu().numpy()
 
 
+# ===== 特徵擴充：多尺度 × 多切面 =====
+# 9 個切面（Setio 2016 的 9-view 做法）：3 個正交面 + 6 個穿過中心的對角面
+PLANES_9 = ("axial", "coronal", "sagittal",
+            "diag_z1", "diag_z2", "diag_y1", "diag_y2", "diag_x1", "diag_x2")
+EMBED_DIM = 1536   # CLS(768) + patch 平均(768)
+
+
+def cube_to_9planes(cube: np.ndarray) -> list[np.ndarray]:
+    """cube (Z, Y, X) 邊長 n → 9 張 (n, n) 切面，順序同 PLANES_9
+    對角面沿對角線取樣，間距是 √2 mm（略被壓扁），Curia-2 會再 resize 到 512，影響不大
+    """
+    n = cube.shape[0]
+    c, i = n // 2, np.arange(n)
+    j = i[::-1]
+    planes = [
+        cube[c],                         # axial
+        np.flipud(cube[:, c]),           # coronal
+        np.flipud(cube[:, :, c]),        # sagittal
+        np.flipud(cube[:, i, i]),        # 含 z 軸、沿 xy 對角線
+        np.flipud(cube[:, i, j]),        # 含 z 軸、沿 xy 反對角線
+        np.flipud(cube[i, :, i]),        # 含 y 軸、沿 zx 對角線
+        np.flipud(cube[i, :, j]),
+        np.flipud(cube[i, i, :]),        # 含 x 軸、沿 zy 對角線
+        np.flipud(cube[i, j, :]),
+    ]
+    return [np.ascontiguousarray(p, dtype=np.float32) for p in planes]
+
+
+def denoise_cube(hu: np.ndarray, method: str | None) -> np.ndarray:
+    """影像增強（直接在 HU 上做，Curia-2 吃原始 HU，不能用 process.enhancement 的 RGB 窗位版）"""
+    if method is None:
+        return hu
+    img = sitk.GetImageFromArray(hu.astype(np.float32))
+    match method:
+        case "median":
+            img = sitk.Median(img, [1, 1, 1])
+        case "bilateral":
+            img = sitk.Bilateral(img, domainSigma=1.0, rangeSigma=70.0)
+        case "curvature":
+            img = sitk.CurvatureFlow(img, timeStep=0.0625, numberOfIterations=3)
+        case _:
+            raise ValueError(f"未知的 denoise: {method}")
+    return sitk.GetArrayFromImage(img)
+
+
+# ===== 衍生特徵：結節大小、形狀、HU 統計（不靠 Curia-2，直接從 HU 算）=====
+DESC_NAMES = (
+    # 中心球體內的 HU（不用分割，最穩定）
+    "ball3_mean", "ball3_std", "ball5_mean", "ball5_std", "ball5_frac_solid",
+    "ball10_mean", "ball10_std", "ball10_frac_solid", "ball10_frac_dense",
+    # 分割出來的結節
+    "found", "seg_method", "attached_wall",
+    "log_volume", "eq_diameter", "feret_diameter", "elongation", "flatness", "roundness",
+    "seg_mean", "seg_std", "seg_p90", "seg_frac_solid",
+)
+SOLID_HU, DENSE_HU = -300.0, -500.0
+# 依序嘗試：(門檻, 斷開細連接的半徑)。先切掉血管；太小的結節會被一起切掉，就不切；再找不到就放寬門檻（毛玻璃）
+SEG_TRIES = ((-500.0, 1), (-500.0, 0), (-650.0, 0))
+
+
+def _segment(hu: np.ndarray, r: np.ndarray, thr: float, open_r: int, far: float = 20.0, ball: int = 10):
+    """回傳 (結節 mask, 是否貼胸壁 / 縱膈)；找不到回傳 (None, None)
+    1. 滾球法：把肺（非實心）做半徑 ball mm 的閉合 → 貼壁的小突起被包進肺裡，厚胸壁留在外面
+    2. 實心 ∩ 肺 →（斷開細連接）
+    3. 分水嶺：中心最近的實心點、離中心 ≥ far mm 的實心、明顯的空氣 三種種子一起長，
+       結節跟血管 / 其他組織在最細的「頸部」分開
+    """
+    dense = hu > thr
+    air = sitk.ConstantPad(sitk.GetImageFromArray((~dense).astype(np.uint8)), [ball] * 3, [ball] * 3, 0)
+    lung = sitk.BinaryMorphologicalClosing(air, [ball] * 3)
+    lung = sitk.GetArrayFromImage(sitk.Crop(lung, [ball] * 3, [ball] * 3)).astype(bool)
+    m = sitk.GetImageFromArray((dense & lung).astype(np.uint8))
+    if open_r:
+        m = sitk.BinaryMorphologicalOpening(m, [open_r] * 3)
+    M = sitk.GetArrayFromImage(m).astype(bool)
+    near = M & (r <= 5)
+    if not near.any():
+        return None, None
+    seed = tuple(np.argwhere(near)[np.argmin(r[near])])
+
+    dist = sitk.SmoothingRecursiveGaussian(
+        sitk.SignedMaurerDistanceMap(m, insideIsPositive=False, squaredDistance=False), 1.0)
+    E = sitk.GetArrayFromImage(dist)
+    mk = np.zeros(hu.shape, np.uint8)
+    mk[M & (r >= far)] = 2
+    mk[(~M) & (E > 1.5)] = 3
+    mk[seed] = 1
+    W = sitk.GetArrayFromImage(sitk.MorphologicalWatershedFromMarkers(
+        dist, sitk.GetImageFromArray(mk), markWatershedLine=False, fullyConnected=True))
+    lab = sitk.GetArrayFromImage(sitk.ConnectedComponent(sitk.GetImageFromArray(((W == 1) & M).astype(np.uint8))))
+    nod = lab == lab[seed]
+    if not nod.any():
+        return None, None
+    grown = sitk.GetArrayFromImage(sitk.BinaryDilate(sitk.GetImageFromArray(nod.astype(np.uint8)), [2] * 3))
+    attached = bool((dense & ~lung & grown.astype(bool)).any())
+    return nod, attached
+
+
+def nodule_descriptors(hu: np.ndarray, return_mask: bool = False):
+    """hu：以結節為中心、1mm 的 HU 方塊（原圖，不擴增，例如 64³）→ len(DESC_NAMES) 維向量"""
+    c = hu.shape[0] // 2
+    zz, yy, xx = np.indices(hu.shape)
+    r = np.sqrt((zz - c) ** 2 + (yy - c) ** 2 + (xx - c) ** 2)
+
+    d = {}
+    for rad in (3, 5, 10):
+        v = hu[r <= rad]
+        d[f"ball{rad}_mean"], d[f"ball{rad}_std"] = v.mean(), v.std()
+        d[f"ball{rad}_frac_solid"] = (v > SOLID_HU).mean()
+        d[f"ball{rad}_frac_dense"] = (v > DENSE_HU).mean()
+
+    comp, method, attached = None, len(SEG_TRIES), False
+    for method, (thr, open_r) in enumerate(SEG_TRIES):
+        comp, attached = _segment(hu, r, thr, open_r)
+        if comp is not None:
+            break
+
+    if comp is None:
+        d.update({k: 0.0 for k in DESC_NAMES if k not in d})
+        d["seg_method"] = float(len(SEG_TRIES))
+    else:
+        st = sitk.LabelShapeStatisticsImageFilter()
+        st.ComputeFeretDiameterOn()
+        st.Execute(sitk.GetImageFromArray(comp.astype(np.uint8)))
+        v = hu[comp]
+        d.update({
+            "found": 1.0, "seg_method": float(method), "attached_wall": float(attached),
+            "log_volume": np.log1p(st.GetPhysicalSize(1)),
+            "eq_diameter": 2 * st.GetEquivalentSphericalRadius(1),
+            "feret_diameter": st.GetFeretDiameter(1),
+            "elongation": st.GetElongation(1), "flatness": st.GetFlatness(1), "roundness": st.GetRoundness(1),
+            "seg_mean": v.mean(), "seg_std": v.std(), "seg_p90": np.percentile(v, 90),
+            "seg_frac_solid": (v > SOLID_HU).mean(),
+        })
+    vec = np.nan_to_num(np.array([d[k] for k in DESC_NAMES], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    return (vec, comp) if return_mask else vec
+
+
+def multiscale_views(img_1mm: sitk.Image, real_index: tuple, scales=(32, 64),
+                     n_aug: int = 0, rng: np.random.Generator | None = None,
+                     denoise: str | None = None, return_cube: bool = False):
+    """一顆結節 → [原始, 擴增1, ..., 擴增n]，每個 view 是 len(scales) × 9 張切面（尺度在外、切面在內）
+    先切 max(scales)³ 的方塊（擴增時在這一步做旋轉 / 翻轉 / 位移 / 雜訊），小尺度從同一個方塊正中間再切
+    """
+    big = max(scales)
+    views, base = [], None
+    for k in range(n_aug + 1):
+        hu, _ = crop_planes(img_1mm, real_index, crop_size=int(big * 1.5), out_size=big,
+                            augment=k > 0, rng=rng)
+        if k == 0:
+            base = hu               # 原圖（去雜訊前），給 nodule_descriptors 用
+        hu = denoise_cube(hu, denoise)
+        imgs = []
+        for s in scales:
+            o = (big - s) // 2
+            imgs += cube_to_9planes(hu[o:o + s, o:o + s, o:o + s])
+        views.append(imgs)
+    return (views, base) if return_cube else views
+
+
+@torch.no_grad()
+def embed_images(images: list[np.ndarray], processor, model, device: str,
+                 batch_size: int = 18) -> np.ndarray:
+    """一串 HU 切面 → (N, 1536)：CLS(768) 串接 patch token 平均(768)
+    兩種 pooling 都存，訓練時再選要用 cls 還是 cls+mean
+    """
+    out = []
+    for k in range(0, len(images), batch_size):
+        inputs = processor(images[k:k + batch_size], return_tensors="pt").to(device)
+        o = model(**inputs)
+        out.append(torch.cat([o.pooler_output, o.last_hidden_state[:, 1:].mean(dim=1)], dim=-1)
+                   .float().cpu().numpy())
+    return np.concatenate(out)
+
+
 # main：抽特徵存成 npz，之後拿去訓練分類器
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
